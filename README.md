@@ -1,6 +1,8 @@
 # share-skill
 
-ชุด skill + rule ของ Claude Code สำหรับติดตั้งบนเครื่องอื่น ตอนนี้มี `nextjs-structure` (วางโครง Next.js App Router แบบ feature-first)
+ชุด skill + rule ของ Claude Code สำหรับติดตั้งบนเครื่องอื่น ตอนนี้มี `nextjs-structure`: วางโครง Next.js App Router แบบ **Feature-first Layered Architecture**
+- **Feature-first:** แบ่งโฟลเดอร์ตาม feature ก่อน (`features/<side>/<feature>/`)
+- **Layered:** ภายในแต่ละ feature แบ่งชั้น `action → service → repository` และ `domain` สำหรับกฎล้วน (คล้าย controller–service–repository ฝั่ง backend)
 
 ```
 share-skill/

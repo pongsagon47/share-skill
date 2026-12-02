@@ -1,9 +1,11 @@
 ---
 name: nextjs-structure
-description: How to lay out and split code in a Next.js App Router app (feature-first). app/ holds routes only and page.tsx composes; every feature has the same shape (action.ts, repository.ts, domain.ts, schema.ts, components/); shared code sits at the side level or in components/ui and lib/. Covers what belongs in an action versus the repository, read-only actions, auth/session placement, when to split or merge files, naming (utils/helpers/common with a clear scope), server-action export rules, zod validation, and backend-API apps (server calls plus TanStack Query, token in an httpOnly cookie). Use when starting a Next.js project, adding a page, feature, component, server action, DB query, API call or form validation, deciding whether to split or merge files, or reviewing where code belongs.
+description: How to lay out and split code in a Next.js App Router app (Feature-first Layered Architecture). app/ holds routes only and page.tsx composes; every feature has the same shape (action.ts, repository.ts, domain.ts, schema.ts, components/); shared code sits at the side level or in components/ui and lib/. Covers what belongs in an action versus the repository, read-only actions, auth/session placement, when to split or merge files, naming (utils/helpers/common with a clear scope), server-action export rules, zod validation, and backend-API apps (server calls plus TanStack Query, token in an httpOnly cookie). Use when starting a Next.js project, adding a page, feature, component, server action, DB query, API call or form validation, deciding whether to split or merge files, or reviewing where code belongs.
 ---
 
 # Writing Next.js App Router code: structure and file splitting
+
+**Architecture: Feature-first Layered Architecture.** Code is grouped by feature first, and inside each feature it is split into layers: `action` (entry point) → `service` (workflow) → `repository` (DB access), with `domain` for pure rules. It is package-by-feature with controller–service–repository layers inside each feature. It is not Feature-Sliced Design (FSD), and not Vertical Slice Architecture (one slice per use case, no inner layers).
 
 The goal is one predictable shape. Anyone who opens any feature knows where everything is, and nobody restructures later.
 
