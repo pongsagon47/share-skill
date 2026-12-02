@@ -77,10 +77,15 @@ The DB schema is not `domain.ts`: it lives in `db/schema`. The name `domain` avo
   - Every action checks the session itself; it is an endpoint anyone can hit.
   - Repository functions do not check the session. They take ids such as `campaignId` or `teamId` that the page or action already verified.
 - **DB code may stay inline in an action** when it is one-off and reads clearly there, such as a single `update … set active = ?`.
-- **Move a workflow out of the action into the service** when:
-  - more than one entry point uses it;
+- **Move a workflow out of the action into the service** when any of these holds. Size and reuse decide; a transaction does not:
+  - more than one entry point uses it (preview and confirm, an action and a route handler, an ops script);
   - its logic exceeds about 60 lines;
   - it touches 4 or more tables in one transaction.
+
+  Otherwise the work stays in the action, even when it runs a transaction. A service does not need a transaction either: an Excel export (read, shape, build the file) is a service that a route handler calls.
+- **Action versus service:**
+  - The action is the entry point: session check, input validation, Next APIs (`refresh`, `redirect`), and errors turned into `{ ok, error }`.
+  - The service is the work itself: it takes verified ids and a `tx`, throws errors, and never touches the session or Next APIs, so a route handler or a script can call it too.
 - **Transactions:** an action, an action wrapper or a service may own the transaction. Whoever receives a `tx` uses it, and the repository never opens its own.
 - **Move it to `repository.ts`** when:
   - more than one action, page or operation uses it;
@@ -95,8 +100,9 @@ The DB schema is not `domain.ts`: it lives in `db/schema`. The name `domain` avo
 | UI of one feature (any of its pages) | `features/<side>/<feature>/components/` |
 | UI shared by several features of one side | `features/<side>/components/` |
 | UI primitive used by every side | `components/ui/` |
-| Domain type, constant, label, pure rule | `domain.ts` of the feature that owns it, or the side's `domain.ts` when several features share it |
-| DB access used by several features of a side | the side's `repository.ts` (or a concept folder such as `campaign/repository.ts`) |
+| Domain type, constant, label, pure rule | `domain.ts` of the feature that owns it, or the side's `domain.ts` when no single feature owns it |
+| Service, repository or rule that another feature of the same side also needs | stays in the feature that owns it; the other feature imports it |
+| DB access several features of a side need and no single feature owns | the side's `repository.ts` (or a concept folder such as `campaign/repository.ts`) |
 | Session check, login/logout | the side's `auth/` |
 | Helper used by one file | inside that file, not exported |
 | Pure domain-free helper | `lib/<topic>.ts` |
@@ -219,8 +225,15 @@ app  →  features  →  lib / db
 
 - `components/ui` imports nothing from `features/` or `app/`.
 - Nothing imports from `app/`.
-- `features/<side>/<a>` does not import `features/<side>/<b>`. Move the shared piece up to the side level.
-  - Exception: a feature that coordinates others, such as Excel import or export, may read the `domain.ts` of the features it handles. Never the reverse, and never their actions.
+- Features of the same side may import each other's public interface when the business needs it, without cycles.
+  - The public interface is `domain.ts`, `schema.ts`, the repository and the service.
+  - Never import another feature's `components/`, actions or unexported helpers.
+  - A feature that coordinates others, such as Excel import or export, may read the `domain.ts` of the features it handles. Never the reverse.
+- **Ownership decides where shared code lives, not how many features use it:**
+  - It clearly belongs to one feature: it stays there, and other features of the same side import it.
+  - No single feature owns it: move it to the side level (`features/<side>/repository.ts`, `audit.ts`, `excel/`).
+  - Both sides use it: move it to `features/shared/`, because sides never import each other.
+  - Never move code up because it "may be reused later". Move it when a second user actually exists.
 - Sides, such as admin and customer, do not import each other. They share through `features/shared/` or `lib/`.
 
 To enforce these rules with ESLint, or to move an existing project to this layout, see [references/restructuring.md](references/restructuring.md).

@@ -80,6 +80,10 @@ Not every feature needs every layer, and not every flow passes through every lay
 2. Its logic exceeds about 60 lines.
 3. It touches 4 or more tables in one transaction.
 
+- A transaction alone is not a reason to create a service. Short work with a transaction stays in the action (often through an action wrapper that opens it).
+- A service need not use a transaction. An Excel export (read, shape, build the file) called by a route handler is a service.
+- The action is the entry point (session, validation, Next APIs, errors → `{ ok, error }`). The service is the work (verified ids and `tx` in, errors thrown out), so routes and scripts can reuse it.
+
 **DB access:**
 
 - Actions may query the DB directly for simple, one-off mutations.
@@ -138,7 +142,7 @@ Not every feature needs every layer, and not every flow passes through every lay
 | UI shared by several features of one side | `features/<side>/components/` |
 | UI of one feature (all its pages) | `features/<side>/<feature>/components/` |
 | logic both sides use | `features/shared/` |
-| code several features of one side use | side level: `domain.ts`, `repository.ts`, `auth/`, technical modules |
+| code of one side that no single feature owns | side level: `domain.ts`, `repository.ts`, `auth/`, technical modules |
 | domain-free utilities and infrastructure | `lib/`, which **holds no business rules** |
 
 - Choose a location by ownership and responsibility, not by how many places use the code. Never move code to a shared layer because it "may be reused later".
@@ -147,6 +151,7 @@ Not every feature needs every layer, and not every flow passes through every lay
 ## 10. Cross-feature dependencies
 
 - Features of the same side may import each other when the business needs it, without cycles.
+- Code that belongs to one feature stays in that feature even when other features use it. Move it to the side level only when no single feature owns it, and to `features/shared/` only when both sides use it.
 - **Public interface of a feature:** `domain.ts`, `schema.ts`, repository, service. Never reach into another feature's `components/` or internal helpers. UI two features need moves up to the side level.
 - A feature that coordinates others (Excel import/export) may read their `domain.ts`. The reverse is not allowed.
 - A shared module never depends on the features that use it. Do not create shared abstractions before a real need appears.
