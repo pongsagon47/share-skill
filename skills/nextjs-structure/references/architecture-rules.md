@@ -21,8 +21,10 @@ Do not refactor working code only to match the pattern. Refactor when there is a
 | domain | `domain.ts` | anywhere | business rules, domain types, constants, pure logic |
 | schema | `schema.ts` | anywhere | input validation shared by form and action |
 | session | `auth/session.ts` (`server-only`) | server | `verify…Session()` |
+| api | `api.ts` (backend-API apps) | server or browser | endpoint functions that take an `ApiClient` and map the raw API shape to UI types |
+| hook | `hook.ts` (`"use client"`, backend-API apps) | browser | TanStack Query hooks that call `api.ts` with the browser client |
 
-Not every feature needs every layer, and not every flow passes through every layer.
+Not every feature needs every layer, and not every flow passes through every layer. In a backend-API app, Server Components and actions call `api.ts` with the server client directly. A `repository.ts` that only passes the client along is a pass-through, so add one only for real server-side logic.
 
 ## 2. Allowed dependencies
 
@@ -30,7 +32,9 @@ Not every feature needs every layer, and not every flow passes through every lay
 |---|---|---|
 | app | component, action, service, repository, domain, schema, session, lib, db (system routes only, e.g. health) | any |
 | feature server component | component, action, service (read), repository (read), domain, schema, session, lib | any |
-| client component | component, action, domain, schema, pure lib | repository, service, session, db |
+| client component | component, action, hook, domain, schema, pure lib | repository, service, session, db, api |
+| api | domain, schema, API client types and errors (`lib/api/client`) | domain, schema |
+| hook | api, domain, schema, browser API client, TanStack Query | any client-safe type |
 | `components/ui` | `components/ui`, pure lib | none |
 | action | service, repository, domain, schema, session, lib, db | any |
 | service | repository, domain, schema, lib, db, other services of the same scope | any |

@@ -1,9 +1,11 @@
 # Data from a backend API
 
-Use this when Next.js is the frontend and the data comes from a separate backend API. Both paths exist in the same project, often in the same page:
+Use this when Next.js is the frontend and the data comes from a separate backend API. A runnable version of everything below, with a mock backend, is the `api` branch of [nextjs-starter](https://github.com/pongsagon47/nextjs-starter/tree/api) (`npx degit pongsagon47/nextjs-starter#api my-app`).
 
-- **Server path:** Server Components and server actions call the API.
-- **Client path:** TanStack Query hooks call the API from the browser.
+Two paths exist in the same project, often on the same page:
+
+- **Server path:** Server Components and server actions call the backend with `serverApi`.
+- **Client path:** TanStack Query hooks call it from the browser with `browserApi`, through a Next route that attaches the token.
 
 Each endpoint is written once, in `api.ts`, and both paths call it.
 
@@ -11,64 +13,73 @@ Each endpoint is written once, in `api.ts`, and both paths call it.
 
 ```
 lib/api/
-├── client.ts          ← createApiClient(): fetch wrapper, auth header, timeout, ApiError
-├── config.ts          ← cookie name, env reading (no server-only imports)
-├── server.ts          ← server-only client: token from the httpOnly cookie
-└── browser.ts         ← browser client: through the Next proxy, or direct to the backend
+├── client.ts          ← createApiClient(): fetch wrapper, Bearer token, JSON, timeout, ApiError
+├── config.ts          ← cookie names, tokenCookies(), clearTokenCookies(), apiUrl() (no server-only imports)
+├── server.ts          ← serverApi: token from the httpOnly cookie (server-only)
+├── browser.ts         ← browserApi: through /api/backend, or direct to the backend
+└── refresh.ts         ← refreshTokens(): POST /auth/refresh, deduped per process (imported by proxy.ts)
 
-app/api/backend/[...path]/route.ts   ← proxy that attaches the token (proxy mode)
-components/providers.tsx             ← QueryClientProvider, used by the root layout
+proxy.ts                              ← refreshes expired tokens before the request reaches a page, action or route
+app/api/backend/[...path]/route.ts    ← forwards browser calls and attaches the token
+components/providers.tsx              ← QueryClientProvider, used by the root layout
+features/shared/action-runner.ts      ← runAction(): ApiError → { ok: false, error, fieldErrors }, 401 → /login
 
 features/<feature>/
-├── api.ts             ← endpoint functions; take an ApiClient, map API data → UI types
-├── domain.ts          ← UI/response types (hand-written) + TanStack query keys + Next cache tags
-├── schema.ts         ← zod: request/form input (+ critical responses)
-├── repository.ts      ← server-only: api.ts with the server client
-├── action.ts         ← "use server": validate with zod → api.ts → refresh caches
-├── hook.ts           ← "use client": useQuery/useMutation with the browser client
+├── api.ts             ← endpoint functions; take an ApiClient, map the raw API shape → UI types
+├── domain.ts          ← hand-written UI types + TanStack query keys + labels and UI rules
+├── schema.ts          ← zod: form and action input
+├── action.ts          ← "use server": zod → api.ts with serverApi → refresh()
+├── hook.ts            ← "use client": useQuery / useMutation with browserApi
 └── components/
 ```
+
+**No `repository.ts` by default.** A Server Component calls `api.ts` with `serverApi` directly (`listItems(serverApi, filter)`). A repository that only passes `serverApi` along is a pass-through. Add one only for real server-side logic, such as combining several endpoints or caching. Put small response handling, such as 404 → `null`, in `api.ts`, where both paths share it.
 
 ## Which path to use
 
 | Case | Path |
 |---|---|
-| Data shown when the page opens | **Server:** a Server Component through `repository.ts` |
+| Data shown when the page opens | **Server:** a Server Component calls `api.ts` with `serverApi` |
 | Forms and buttons that write data | **Server action** in `action.ts` |
 | Data driven by client state without navigation (search-as-you-type, live filters) | **Client:** `hook.ts` |
 | Polling, realtime, infinite scroll | **Client** |
-| Optimistic updates on data that lives in the client cache | **Client:** `useMutation` |
-| Server renders first, client takes over | **Both:** prefetch on the server, then `HydrationBoundary` with the same query key |
+| Optimistic updates on data in the client cache | **Client:** `useMutation` |
+| Server renders first, client takes over | **Both:** fetch on the server into a `QueryClient`, then `HydrationBoundary` with the same query key |
 
-**After any write, refresh both caches.** Update the Next cache tag, either in the action or through `router.refresh()`, and invalidate the TanStack query key. `domain.ts` keeps the key and the tag of the same data side by side so that neither is forgotten.
+**Why not read through actions:** Next.js dispatches server actions one at a time per client and sends them as POST. Reads that fire often, such as search-as-you-type, queue behind each other, cannot cancel stale requests, and get no cache. Use a hook for those.
 
-## Auth: token in an httpOnly cookie, two browser modes
+**After any write, refresh both caches.** Refresh server-rendered parts with `refresh()` in the action or `router.refresh()` on the client, and invalidate the TanStack key (`invalidateQueries({ queryKey: itemKeys.all })`). If you forget one, the screen shows stale data.
 
-The login action receives the token from the API and stores it in an **httpOnly** cookie. Browser JavaScript never reads it.
+**What the browser can see:** server-path calls never appear in the Network tab, and neither do the backend URL or the token. Everything that reaches the browser can be seen, though: RSC props, action arguments and return values, and JSON that passes through `/api/backend`. Map responses to UI types in `api.ts` so that only the fields the screen needs leave the server.
 
-- **Server path:** `lib/api/server.ts` reads the cookie and sends `Authorization: Bearer …`.
-- **Browser path, `NEXT_PUBLIC_API_MODE=proxy` (default):** the browser calls `/api/backend/*`. The route handler reads the cookie, adds the header and forwards the request. No CORS setup is needed.
-- **Browser path, `NEXT_PUBLIC_API_MODE=direct`:** the browser calls the backend with `credentials: "include"`. This mode needs three things:
-  - the backend reads the token from the cookie itself;
-  - the cookie is set on a parent domain shared by both (`COOKIE_DOMAIN=.example.com`);
-  - the backend's CORS allows credentials for the frontend origin.
+## Auth: tokens in httpOnly cookies, refreshed in the proxy
 
-Refresh tokens are not covered here. If the API uses them, refresh inside `createApiClient` on a 401 (server side), or in the proxy.
+```
+login action ── POST /auth/login ──▶ backend
+   └─ sets httpOnly cookies: access_token (expires 30 s before the backend token) + refresh_token
+
+every request ── proxy.ts
+   ├─ access_token present        → continue
+   ├─ missing, refresh_token set  → POST /auth/refresh → new tokens on this request + Set-Cookie on the response
+   └─ neither / refresh fails     → /login (pages) or 401 (/api/backend)
+
+Server Component / action ── serverApi ── Bearer from cookie ──▶ backend
+browser (hook)            ── /api/backend/* (route adds Bearer) ──▶ backend
+```
+
+- **Refresh in `proxy.ts`, not in the API client.** A Server Component cannot set cookies. It could use a refreshed token for one render, but it could not store a rotated refresh token, and the next request would log the user out.
+- **Dedupe concurrent refreshes.** Several parallel requests, such as link prefetches, share one refresh per process (`lib/api/refresh.ts`). With several instances, ask the backend to accept the previous refresh token for a few seconds after rotation.
+- **`refresh.ts` must not import `server-only`.** The proxy does not run in the react-server environment.
+- **Browser modes:**
+  - **`NEXT_PUBLIC_API_MODE=proxy` (default):** the browser never holds a token, and no CORS setup is needed.
+  - **`NEXT_PUBLIC_API_MODE=direct`:** the browser calls the backend with `credentials: "include"`. This needs three things:
+    - `COOKIE_DOMAIN`, a parent domain both sides share;
+    - a backend that reads the token from the cookie;
+    - CORS that allows credentials.
+    
+    Also add the backend origin to CSP `connect-src`.
 
 ## Code
-
-### lib/api/config.ts
-
-```ts
-export const TOKEN_COOKIE = "access_token";
-
-/** Backend base URL for server-side calls (never exposed to the browser). */
-export function apiUrl() {
-  const url = process.env.API_URL;
-  if (!url) throw new Error("API_URL is not set");
-  return url.replace(/\/+$/, "");
-}
-```
 
 ### lib/api/client.ts
 
@@ -76,19 +87,21 @@ export function apiUrl() {
 export type ApiRequestInit = Omit<RequestInit, "body"> & { body?: BodyInit; json?: unknown };
 export type ApiClient = <T>(path: string, init?: ApiRequestInit) => Promise<T>;
 
+/** Backend error; body shape { code, message, fields? } */
 export class ApiError extends Error {
   constructor(
     readonly status: number,
     message: string,
     readonly code?: string,
-    readonly body?: unknown,
+    readonly fields?: Record<string, string[] | undefined>,
   ) {
     super(message);
   }
 }
 
 type Options = {
-  baseUrl: string;
+  /** A function is read at call time (after getToken): env vars may be missing at build time. */
+  baseUrl: string | (() => string);
   getToken?: () => string | undefined | Promise<string | undefined>;
   credentials?: RequestCredentials;
   timeoutMs?: number;
@@ -97,11 +110,13 @@ type Options = {
 export function createApiClient({ baseUrl, getToken, credentials, timeoutMs = 15_000 }: Options): ApiClient {
   return async <T>(path: string, { json, body, headers: h, signal, ...init }: ApiRequestInit = {}) => {
     const headers = new Headers(h);
+    // Token first: during prerender, cookies() suspends before the missing env var is read.
     const token = await getToken?.();
     if (token) headers.set("Authorization", `Bearer ${token}`);
     if (json !== undefined) headers.set("Content-Type", "application/json");
 
-    const res = await fetch(`${baseUrl}${path}`, {
+    const base = typeof baseUrl === "function" ? baseUrl() : baseUrl;
+    const res = await fetch(`${base}${path}`, {
       ...init,
       headers,
       credentials,
@@ -110,52 +125,151 @@ export function createApiClient({ baseUrl, getToken, credentials, timeoutMs = 15
     });
     const data: unknown = res.status === 204 ? undefined : await res.json().catch(() => undefined);
     if (!res.ok) {
-      const e = (data ?? {}) as { message?: string; code?: string };
-      throw new ApiError(res.status, e.message ?? res.statusText, e.code, data);
+      const e = (data ?? {}) as { message?: string; code?: string; fields?: Record<string, string[]> };
+      throw new ApiError(res.status, e.message ?? res.statusText, e.code, e.fields);
     }
     return data as T;
   };
 }
 ```
 
-### lib/api/server.ts
+Plain `fetch` covers what axios is usually added for: base URL, auth header, JSON, typed errors and timeout. It also works in Server Components, actions, route handlers, the proxy and the browser, and it can stream bodies, which the proxy route needs. Use XHR in one function only if an upload needs a progress bar.
+
+### lib/api/config.ts
 
 ```ts
+export const ACCESS_COOKIE = "access_token";
+export const REFRESH_COOKIE = "refresh_token";
+const ACCESS_SKEW_SECONDS = 30;
+
+/** Response of /auth/login and /auth/refresh */
+export type TokenSet = { accessToken: string; refreshToken: string; expiresIn: number; refreshExpiresIn: number };
+
+type CookieOptions = { httpOnly: true; secure: boolean; sameSite: "lax"; path: "/"; maxAge: number; domain?: string };
+
+/** Cookies for a TokenSet; used by the login action (cookies()) and proxy.ts (response.cookies). */
+export function tokenCookies(t: TokenSet): [name: string, value: string, options: CookieOptions][] {
+  const base = {
+    httpOnly: true as const,
+    secure: process.env.NODE_ENV === "production",
+    sameSite: "lax" as const,
+    path: "/" as const,
+    domain: process.env.COOKIE_DOMAIN || undefined, // direct mode only
+  };
+  return [
+    // The access cookie disappears just before the backend token expires, so the proxy refreshes in time.
+    [ACCESS_COOKIE, t.accessToken, { ...base, maxAge: Math.max(t.expiresIn - ACCESS_SKEW_SECONDS, 1) }],
+    [REFRESH_COOKIE, t.refreshToken, { ...base, maxAge: t.refreshExpiresIn }],
+  ];
+}
+
+export function clearTokenCookies(store: { delete(options: { name: string; path: string; domain?: string }): unknown }) {
+  for (const name of [ACCESS_COOKIE, REFRESH_COOKIE]) store.delete({ name, path: "/", domain: process.env.COOKIE_DOMAIN || undefined });
+}
+
+/** Backend base URL for server-side calls (never sent to the browser). */
+export function apiUrl() {
+  const url = process.env.API_URL;
+  if (!url) throw new Error("API_URL is not set");
+  return url.replace(/\/+$/, "");
+}
+```
+
+### lib/api/server.ts and browser.ts
+
+```ts
+// server.ts
 import "server-only";
 import { cookies } from "next/headers";
 import { createApiClient } from "./client";
-import { apiUrl, TOKEN_COOKIE } from "./config";
+import { ACCESS_COOKIE, apiUrl } from "./config";
 
+// baseUrl is the function, not apiUrl(): `next build` (for example in Docker) has no API_URL.
 export const serverApi = createApiClient({
-  baseUrl: apiUrl(),
-  getToken: async () => (await cookies()).get(TOKEN_COOKIE)?.value,
+  baseUrl: apiUrl,
+  getToken: async () => (await cookies()).get(ACCESS_COOKIE)?.value,
 });
 ```
 
-If the project builds without env vars, as in a Docker build, create the client lazily inside a function instead of at import time.
-
-### lib/api/browser.ts
-
 ```ts
+// browser.ts
 import { createApiClient } from "./client";
 
 const direct = process.env.NEXT_PUBLIC_API_MODE === "direct";
 
 export const browserApi = createApiClient(
-  direct
-    ? { baseUrl: process.env.NEXT_PUBLIC_API_URL ?? "", credentials: "include" }
-    : { baseUrl: "/api/backend" },
+  direct ? { baseUrl: process.env.NEXT_PUBLIC_API_URL ?? "", credentials: "include" } : { baseUrl: "/api/backend" },
 );
 ```
 
-### app/api/backend/[...path]/route.ts (proxy mode)
+### lib/api/refresh.ts
+
+```ts
+import { createApiClient } from "./client";
+import { apiUrl, type TokenSet } from "./config";
+
+/** In-flight refresh per refresh token: parallel requests share one result instead of rotating twice. */
+const inflight = new Map<string, Promise<TokenSet | null>>();
+
+/** New tokens, or null when the refresh token is no longer valid. No "server-only": proxy.ts imports it. */
+export function refreshTokens(refreshToken: string): Promise<TokenSet | null> {
+  let pending = inflight.get(refreshToken);
+  if (!pending) {
+    pending = createApiClient({ baseUrl: apiUrl, timeoutMs: 10_000 })<TokenSet>("/auth/refresh", {
+      method: "POST",
+      json: { refreshToken },
+    })
+      .catch(() => null)
+      .finally(() => setTimeout(() => inflight.delete(refreshToken), 5_000));
+    inflight.set(refreshToken, pending);
+  }
+  return pending;
+}
+```
+
+### proxy.ts
+
+```ts
+import { NextResponse, type NextRequest } from "next/server";
+import { ACCESS_COOKIE, clearTokenCookies, REFRESH_COOKIE, tokenCookies } from "@/lib/api/config";
+import { refreshTokens } from "@/lib/api/refresh";
+
+export default async function proxy(req: NextRequest) {
+  const { pathname } = req.nextUrl;
+  if (pathname === "/login") return NextResponse.next();
+  if (req.cookies.has(ACCESS_COOKIE)) return NextResponse.next();
+
+  const refresh = req.cookies.get(REFRESH_COOKIE)?.value;
+  const tokens = refresh ? await refreshTokens(refresh) : null;
+  if (!tokens) {
+    const res = pathname.startsWith("/api/")
+      ? NextResponse.json({ code: "unauthorized", message: "Please sign in again" }, { status: 401 })
+      : NextResponse.redirect(new URL("/login", req.nextUrl));
+    if (refresh) clearTokenCookies(res.cookies);
+    return res;
+  }
+
+  const cookies = tokenCookies(tokens);
+  for (const [name, value] of cookies) req.cookies.set(name, value); // this request sees the new token
+  const res = NextResponse.next({ request: { headers: req.headers } });
+  for (const [name, value, options] of cookies) res.cookies.set(name, value, options); // the browser keeps it
+  return res;
+}
+
+export const config = {
+  // every page and /api/backend/*; not the health check or static files
+  matcher: ["/((?!api/health|_next/static|_next/image|favicon.ico|.*\\.[\\w]+$).*)"],
+};
+```
+
+### app/api/backend/[...path]/route.ts
 
 ```ts
 import { cookies } from "next/headers";
 import type { NextRequest } from "next/server";
-import { apiUrl, TOKEN_COOKIE } from "@/lib/api/config";
+import { ACCESS_COOKIE, apiUrl } from "@/lib/api/config";
 
-async function forward(req: NextRequest, { params }: { params: Promise<{ path: string[] }> }) {
+async function forward(req: NextRequest, { params }: RouteContext<"/api/backend/[...path]">) {
   const { path } = await params;
   const base = new URL(`${apiUrl()}/`);
   const target = new URL(path.map(encodeURIComponent).join("/") + req.nextUrl.search, base);
@@ -164,7 +278,7 @@ async function forward(req: NextRequest, { params }: { params: Promise<{ path: s
   const headers = new Headers(req.headers);
   headers.delete("cookie");
   headers.delete("host");
-  const token = (await cookies()).get(TOKEN_COOKIE)?.value;
+  const token = (await cookies()).get(ACCESS_COOKIE)?.value;
   if (token) headers.set("Authorization", `Bearer ${token}`);
 
   const hasBody = !["GET", "HEAD"].includes(req.method);
@@ -173,10 +287,11 @@ async function forward(req: NextRequest, { params }: { params: Promise<{ path: s
     headers,
     body: hasBody ? req.body : undefined,
     redirect: "manual",
+    signal: AbortSignal.timeout(15_000),
     ...(hasBody ? { duplex: "half" } : {}),
   } as RequestInit);
 
-  // fetch already decoded the body: drop headers that describe the encoded form
+  // fetch already decoded the body: drop headers that describe the encoded form; never pass backend cookies on
   const out = new Headers(res.headers);
   out.delete("content-encoding");
   out.delete("content-length");
@@ -187,192 +302,185 @@ async function forward(req: NextRequest, { params }: { params: Promise<{ path: s
 export { forward as GET, forward as POST, forward as PUT, forward as PATCH, forward as DELETE };
 ```
 
-### Login action: store the token
+### Login, logout and the session check
 
 ```ts
-// features/<side>/auth/action.ts — loginSchema (z.object({ username, password })) lives in a schema.ts next to it
+// features/auth/action.ts
 "use server";
 
-import { cookies } from "next/headers";
-import { createApiClient } from "@/lib/api/client";
-import { apiUrl, TOKEN_COOKIE } from "@/lib/api/config";
-import { loginSchema } from "./schema";
+export async function login(_prev: LoginState, formData: FormData): Promise<LoginState> {
+  const parsed = loginSchema.safeParse({ username: formData.get("username"), password: formData.get("password") });
+  if (!parsed.success) return { error: parsed.error.issues[0].message };
 
-export async function login(input: unknown) {
-  const parsed = loginSchema.safeParse(input);
-  if (!parsed.success) return { ok: false as const, error: "Invalid input" };
+  let tokens: TokenSet;
+  try {
+    tokens = await createApiClient({ baseUrl: apiUrl })<TokenSet>("/auth/login", { method: "POST", json: parsed.data });
+  } catch (err) {
+    if (err instanceof ApiError && err.status < 500) return { error: err.message };
+    throw err;
+  }
+  const store = await cookies();
+  for (const [name, value, options] of tokenCookies(tokens)) store.set(name, value, options);
+  redirect("/items");
+}
 
-  const publicApi = createApiClient({ baseUrl: apiUrl() });
-  const { accessToken, expiresIn } = await publicApi<{ accessToken: string; expiresIn: number }>("/auth/login", {
-    method: "POST",
-    json: parsed.data,
-  });
-
-  (await cookies()).set(TOKEN_COOKIE, accessToken, {
-    httpOnly: true,
-    secure: process.env.NODE_ENV === "production",
-    sameSite: "lax",
-    path: "/",
-    maxAge: expiresIn,
-    domain: process.env.COOKIE_DOMAIN || undefined, // direct mode only
-  });
-  return { ok: true as const };
+export async function logout() {
+  const store = await cookies();
+  const refreshToken = store.get(REFRESH_COOKIE)?.value;
+  if (refreshToken) {
+    // revoke on the backend; delete the cookies even if this fails
+    await createApiClient({ baseUrl: apiUrl, timeoutMs: 5_000 })("/auth/logout", { method: "POST", json: { refreshToken } }).catch(() => {});
+  }
+  clearTokenCookies(store);
+  redirect("/login");
 }
 ```
 
-### features/users/schema.ts and domain.ts
-
 ```ts
-// schema.ts — the same schema validates the form (client) and the action (server)
-import { z } from "zod";
-
-export const userInputSchema = z.object({
-  name: z.string().trim().min(1, "Required"),
-  email: z.string().trim().email("Invalid email"),
+// features/auth/session.ts: the real check asks the backend; 401 → /login
+export const verifySession = cache(async (): Promise<Session> => {
+  try {
+    const me = await serverApi<{ id: number; username: string; name: string }>("/auth/me");
+    return { userId: me.id, username: me.username, name: me.name };
+  } catch (err) {
+    if (err instanceof ApiError && err.status === 401) redirect("/login");
+    throw err;
+  }
 });
-export type UserInput = z.infer<typeof userInputSchema>;
 ```
 
-```ts
-// domain.ts — hand-written types of what the UI uses (not the raw API shape) + keys/tags
-export type User = { id: string; name: string; email: string; active: boolean };
-export type UserListParams = { q?: string; page?: number };
-
-export const userKeys = {
-  all: ["users"] as const,
-  list: (p: UserListParams) => ["users", "list", p] as const,
-  detail: (id: string) => ["users", "detail", id] as const,
-};
-
-export const userTags = {
-  all: "users",
-  detail: (id: string) => `users:${id}`,
-};
-```
-
-- **Inputs:** define input types with `z.infer`, so the schema and the type cannot drift apart.
-- **Responses:** write response types by hand. Parse a response with zod only where a wrong shape would be costly, such as money or permissions.
-
-### features/users/api.ts
-
-```ts
-import type { ApiClient, ApiRequestInit } from "@/lib/api/client";
-import type { UserInput } from "./schema";
-import type { User, UserListParams } from "./domain";
-
-type UserDto = { id: string; full_name: string; email: string; status: "ACTIVE" | "INACTIVE" };
-const toUser = (d: UserDto): User => ({ id: d.id, name: d.full_name, email: d.email, active: d.status === "ACTIVE" });
-
-export async function listUsers(api: ApiClient, p: UserListParams, init?: ApiRequestInit) {
-  const qs = new URLSearchParams({ ...(p.q && { q: p.q }), page: String(p.page ?? 1) });
-  const rows = await api<UserDto[]>(`/users?${qs}`, init);
-  return rows.map(toUser);
-}
-
-export async function updateUser(api: ApiClient, id: string, input: UserInput) {
-  return toUser(await api<UserDto>(`/users/${encodeURIComponent(id)}`, { method: "PATCH", json: { full_name: input.name, email: input.email } }));
-}
-```
-
-### features/users/repository.ts (server)
+### features/shared/action-runner.ts
 
 ```ts
 import "server-only";
-import { serverApi } from "@/lib/api/server";
-import { listUsers } from "./api";
-import type { UserListParams } from "./domain";
 
-export const listUsersOnServer = (p: UserListParams) => listUsers(serverApi, p);
+export async function runAction<T extends object = object>(fn: () => Promise<T | void>): Promise<ActionResult<T>> {
+  try {
+    const value = await fn();
+    return { ok: true, ...(value as T) };
+  } catch (err) {
+    if (err instanceof ActionError) return { ok: false, error: err.message };
+    if (err instanceof ApiError && err.status === 401) redirect("/login");
+    if (err instanceof ApiError && err.status < 500) return { ok: false, error: err.message, fieldErrors: err.fields };
+    throw err; // 5xx, network: the error page
+  }
+}
 ```
 
-If reads are cached, for example inside a `"use cache"` function or with `fetch(…, { next: { tags } })`, tag them with `userTags` so actions can refresh them. Caching APIs differ between Next.js versions, so follow the project's version.
+The backend checks the token on every call, so an action needs no `verifySession()` before calling it. It still validates its input with zod, because every `"use server"` export is a public endpoint.
 
-### features/users/action.ts (server)
+### A feature: domain.ts, api.ts
 
 ```ts
+// domain.ts: types the UI uses (hand-written, not the raw API shape) + query keys + UI rules
+export const ITEM_STATUSES = ["draft", "active", "archived"] as const;
+export type ItemStatus = (typeof ITEM_STATUSES)[number];
+export type Item = { id: number; name: string; status: ItemStatus; updatedAt: Date };
+export type ItemFilter = { q: string; status?: ItemStatus };
+
+export const itemKeys = {
+  all: ["items"] as const,
+  list: (filter: ItemFilter) => ["items", "list", filter] as const,
+};
+```
+
+```ts
+// api.ts: written once, called with serverApi (pages, actions) or browserApi (hooks)
+import { ApiError, type ApiClient } from "@/lib/api/client";
+
+type ItemDto = { id: number; name: string; status: ItemStatus; updated_at: string };
+const toItem = (d: ItemDto): Item => ({ id: d.id, name: d.name, status: d.status, updatedAt: new Date(d.updated_at) });
+
+export async function listItems(api: ApiClient, filter: ItemFilter, init?: { signal?: AbortSignal }) {
+  const qs = new URLSearchParams({ ...(filter.q && { q: filter.q }), ...(filter.status && { status: filter.status }) });
+  return (await api<ItemDto[]>(`/items${qs.size ? `?${qs}` : ""}`, init)).map(toItem);
+}
+
+/** Not found → null; the page calls notFound() */
+export async function findItem(api: ApiClient, id: number) {
+  try {
+    return toItem(await api<ItemDto>(`/items/${id}`));
+  } catch (err) {
+    if (err instanceof ApiError && err.status === 404) return null;
+    throw err;
+  }
+}
+```
+
+- **Inputs:** types come from zod (`z.infer`), so the schema and the type cannot drift apart.
+- **Responses:** type them by hand. Parse with zod only where a wrong shape would be costly, such as money or permissions.
+- **`domain.ts` rules** (which buttons to show) must mirror the backend, which makes the real decision and answers 409 or 422.
+
+### action.ts and hook.ts
+
+```ts
+// action.ts
 "use server";
 
-import { updateTag } from "next/cache";
-import { z } from "zod";
-import { ApiError } from "@/lib/api/client";
-import { serverApi } from "@/lib/api/server";
-import { updateUser } from "./api";
-import { userTags } from "./domain";
-import { userInputSchema } from "./schema";
+export async function createItem(_prev: CreateItemState, formData: FormData): Promise<CreateItemState> {
+  const values = { name: String(formData.get("name") ?? ""), note: String(formData.get("note") ?? "") };
+  const parsed = itemInputSchema.safeParse(values);
+  if (!parsed.success) return { ok: false, error: "Check the form", fieldErrors: z.flattenError(parsed.error).fieldErrors, values };
 
-export async function saveUser(id: string, input: unknown) {
-  const parsed = userInputSchema.safeParse(input);
-  if (!parsed.success) return { ok: false as const, fieldErrors: z.flattenError(parsed.error).fieldErrors };
-  try {
-    await updateUser(serverApi, id, parsed.data);
-  } catch (e) {
-    if (e instanceof ApiError) return { ok: false as const, error: e.message };
-    throw e;
-  }
-  updateTag(userTags.all); // Next 16; older versions: revalidateTag(tag)
-  return { ok: true as const };
+  const result = await runAction(async () => ({ id: (await createItemApi(serverApi, parsed.data)).id }));
+  if (!result.ok) return { ...result, values };
+  refresh(); // server-rendered parts; the form also invalidates itemKeys.all for the TanStack cache
+  return result;
 }
 ```
 
-### features/users/hook.ts (client)
-
 ```ts
+// hook.ts
 "use client";
 
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { browserApi } from "@/lib/api/browser";
-import { listUsers, updateUser } from "./api";
-import { userKeys } from "./domain";
-import type { UserInput } from "./schema";
-import type { UserListParams } from "./domain";
-
-export function useUsers(p: UserListParams) {
-  return useQuery({ queryKey: userKeys.list(p), queryFn: () => listUsers(browserApi, p) });
+export function useItems(filter: ItemFilter) {
+  return useQuery({
+    queryKey: itemKeys.list(filter),
+    queryFn: ({ signal }) => listItems(browserApi, filter, { signal }), // stale requests are cancelled
+    placeholderData: keepPreviousData, // keep the old list while typing
+  });
 }
 
-export function useUpdateUser() {
+export function useChangeItemStatus() {
   const qc = useQueryClient();
   return useMutation({
-    mutationFn: ({ id, input }: { id: string; input: UserInput }) => updateUser(browserApi, id, input),
-    onSuccess: () => qc.invalidateQueries({ queryKey: userKeys.all }),
+    mutationFn: ({ id, status }: { id: number; status: ItemStatus }) => changeItemStatus(browserApi, id, status),
+    onSuccess: () => qc.invalidateQueries({ queryKey: itemKeys.all }),
   });
 }
 ```
 
-If server-rendered parts of the page show the same data, also call `router.refresh()` after a client mutation.
+A client component uses the hook, never `browserApi` directly. It may also call server actions, which run on the server with `serverApi`. If server-rendered parts of the page show the same data, call `router.refresh()` after a client mutation too.
 
-### Providers and server prefetch → client hydration
+### Providers and server first → client hydration
 
 ```tsx
 // components/providers.tsx
 "use client";
 
-import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { useState } from "react";
-
-export function Providers({ children }: { children: React.ReactNode }) {
+export function Providers({ children }: { children: ReactNode }) {
   const [client] = useState(() => new QueryClient({ defaultOptions: { queries: { staleTime: 30_000 } } }));
   return <QueryClientProvider client={client}>{children}</QueryClientProvider>;
 }
 ```
 
 ```tsx
-// app/(app)/users/page.tsx — server prefetch, client hook takes over with the same key
-import { dehydrate, HydrationBoundary, QueryClient } from "@tanstack/react-query";
-import { listUsersOnServer } from "@/features/users/repository";
-import { userKeys } from "@/features/users/domain";
-import { UserSearch } from "@/features/users/components/user-search";
-
-export default async function UsersPage() {
-  const qc = new QueryClient();
-  const params = { page: 1 };
-  await qc.prefetchQuery({ queryKey: userKeys.list(params), queryFn: () => listUsersOnServer(params) });
+// app/(app)/items/page.tsx: the async part sits inside <Suspense> (cacheComponents)
+async function Items({ searchParams }: Pick<PageProps<"/items">, "searchParams">) {
+  await verifySession();
+  const filter = itemFilterSchema.parse(await searchParams);
+  const queryClient = new QueryClient();
+  // query() replaces prefetchQuery (deprecated since TanStack 5.108). .catch keeps prefetch semantics:
+  // the query stays in the error state and the client retries.
+  await queryClient.query({ queryKey: itemKeys.list(filter), queryFn: () => listItems(serverApi, filter) }).catch(() => {});
   return (
-    <HydrationBoundary state={dehydrate(qc)}>
-      <UserSearch initialParams={params} /> {/* uses useUsers(params) */}
+    <HydrationBoundary state={dehydrate(queryClient)}>
+      <ItemSearch initialFilter={filter} /> {/* useItems(filter) with the same key: no refetch on load */}
     </HydrationBoundary>
   );
 }
 ```
 
-These examples target TanStack Query v5, zod 4 and Next.js 16 (`updateTag`). On zod 3, use `parsed.error.flatten().fieldErrors`.
+A filter that the client drives can be written to the URL with `window.history.replaceState`. The link stays shareable, and the server does not re-render on every keystroke.
+
+These examples target Next.js 16 (`proxy.ts`, `refresh()`, `RouteContext`), TanStack Query v5.108+ and zod 4.

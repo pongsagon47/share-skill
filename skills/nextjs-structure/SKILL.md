@@ -1,6 +1,6 @@
 ---
 name: nextjs-structure
-description: How to lay out and split code in a Next.js App Router app (Feature-first Layered Architecture). app/ holds routes only and page.tsx composes; every feature has the same shape (action.ts, repository.ts, domain.ts, schema.ts, components/); shared code sits at the side level or in components/ui and lib/. Covers what belongs in an action versus the repository, read-only actions, auth/session placement, when to split or merge files, naming (utils/helpers/common with a clear scope), server-action export rules, zod validation, and backend-API apps (server calls plus TanStack Query, token in an httpOnly cookie). Use when starting a Next.js project, adding a page, feature, component, server action, DB query, API call or form validation, deciding whether to split or merge files, or reviewing where code belongs.
+description: How to lay out and split code in a Next.js App Router app (Feature-first Layered Architecture). app/ holds routes only and page.tsx composes; every feature has the same shape (action.ts, repository.ts, domain.ts, schema.ts, components/); shared code sits at the side level or in components/ui and lib/. Covers what belongs in an action versus the repository, read-only actions, auth/session placement, when to split or merge files, naming (utils/helpers/common with a clear scope), server-action export rules, zod validation, and backend-API apps (server calls plus TanStack Query, tokens in httpOnly cookies refreshed in proxy.ts, no pass-through repository). Use when starting a Next.js project, adding a page, feature, component, server action, DB query, API call or form validation, deciding whether to split or merge files, or reviewing where code belongs.
 ---
 
 # Writing Next.js App Router code: structure and file splitting
@@ -31,7 +31,7 @@ features/
     └── <feature>/                    ← same shape for every feature
         ├── action.ts                   "use server" entry points the browser calls
         ├── service.ts                   server-only multi-step business operations (several → service/<operation>.ts)
-        ├── repository.ts                server-only DB/API access (reads for pages, reused writes, row locks)
+        ├── repository.ts                server-only DB access (reads for pages, reused writes, row locks); none in backend-API apps unless there is real server logic
         ├── domain.ts                    no I/O, usable anywhere: domain types, constants, labels, pure rules
         ├── schema.ts                   zod input schemas (form and action share one)
         ├── components/                  this feature's UI, for all its pages
@@ -71,7 +71,7 @@ The DB schema is not `domain.ts`: it lives in `db/schema`. The name `domain` avo
 ## Actions versus repository
 
 - **Who calls it decides:**
-  - Data shown when the page opens → `repository.ts`, called from the page.
+  - Data shown when the page opens → `repository.ts`, called from the page (in a backend-API app: `api.ts` with `serverApi`).
   - The user clicks or types → `action.ts`, whether it reads or writes. Search-as-you-type, previews before confirming, and checking a scanned code are read-only actions.
 - **Auth:**
   - Every action checks the session itself; it is an endpoint anyone can hit.
@@ -183,37 +183,38 @@ Follow the project's Next.js version for params, caching and Suspense requiremen
 
 ## Data from a backend API
 
-When Next.js is the frontend for a separate API, both paths exist in the same project:
+When Next.js is the frontend for a separate API (no database of its own), two paths exist in the same project:
 
-- **Server path:** Server Components and server actions call the API.
-- **Client path:** TanStack Query hooks call it from the browser.
+- **Server path:** Server Components and server actions call the backend with `serverApi`.
+- **Client path:** `'use client'` components use hooks (`hook.ts`, TanStack Query), which call it with `browserApi` through `/api/backend`.
 
 Write each endpoint once:
 
-- `api.ts`: functions that take an `ApiClient` and map the API's raw data to UI types.
-- `repository.ts` and `action.ts`: call them with the server client.
-- `hook.ts` (`"use client"`): calls them with the browser client.
-- `domain.ts`: holds the query keys and cache tags, so a write refreshes both caches.
+- `api.ts`: functions that take an `ApiClient` and map the API's raw data to UI types. Small response handling, such as 404 → `null`, goes here too.
+- Server Components and `action.ts` call `api.ts` with `serverApi`.
+- `hook.ts` (`"use client"`) calls it with `browserApi`. Components use the hook, never `browserApi` directly.
+- `domain.ts`: hand-written UI types and the query keys.
+- **No `repository.ts` by default.** A wrapper that only passes `serverApi` is a pass-through. Add one only for real server-side logic, such as combining endpoints or caching.
 
 | Case | Path |
 |---|---|
-| Data shown when the page opens | server (`repository.ts` in a Server Component) |
+| Data shown when the page opens | server: a Server Component calls `api.ts` with `serverApi` |
 | Forms and buttons that write data | server action |
-| Search-as-you-type, live filters, polling, infinite scroll, optimistic updates | client (`hook.ts`) |
-| Server renders first, client takes over | prefetch on the server, then `HydrationBoundary` with the same key |
+| Search-as-you-type, live filters, polling, infinite scroll, optimistic updates | client: `hook.ts`. Not actions: Next.js runs actions one at a time per client, as uncached POSTs |
+| Server renders first, client takes over | `queryClient.query(...).catch(() => {})` on the server (`prefetchQuery` is deprecated), then `HydrationBoundary` with the same key |
 
-- **Auth:** the login action stores the API token in an **httpOnly cookie**.
-  - The server client sends it as a Bearer header.
+- **After a write, refresh both caches:** `refresh()` or `router.refresh()` for server-rendered parts, and `invalidateQueries` for the TanStack cache.
+- **Auth:**
+  - The login action stores `access_token` and `refresh_token` in **httpOnly cookies**. The access cookie expires slightly before the backend token.
+  - **`proxy.ts` refreshes automatically.** When the access cookie is gone but the refresh cookie exists, it calls the refresh endpoint, puts the new tokens on the current request and sets them on the response. Server Components cannot set cookies, so the refresh cannot happen in the API client.
+  - `serverApi` sends the token as a Bearer header. Its `baseUrl` is read at call time, so the build works without `API_URL`.
   - In the browser, either:
-    - **proxy (default):** calls go through `app/api/backend/[...path]/route.ts`, which attaches the token; or
+    - **proxy (default):** calls go through `app/api/backend/[...path]/route.ts`, which attaches the token, so the browser never holds one; or
     - **direct:** calls use `credentials: "include"`. The backend must read the cookie, the cookie must sit on a shared parent domain, and CORS must allow credentials.
 - **Types:** write response types by hand in `domain.ts`, mapped from the raw API shape in `api.ts`. Input types come from zod.
-- **`hook.ts` versus `action.ts`:**
-  - Hooks run in the browser and manage loading, cache and refetch.
-  - Actions run on the server and do the work.
-  - A hook may call an action: `useMutation({ mutationFn: saveUser })`.
+- **Use `fetch`, not axios.** The small `createApiClient` wrapper covers base URL, Bearer token, JSON, typed `ApiError` and timeout, and it works everywhere Next runs.
 
-Full code is in [references/api.md](references/api.md): API client, proxy, login, keys, hooks and hydration.
+Full, tested code is in [references/api.md](references/api.md): client, refresh in the proxy, proxy route, login and logout, action runner, hooks and hydration. A runnable copy with a mock backend is the `api` branch of nextjs-starter.
 
 ## Import direction
 
