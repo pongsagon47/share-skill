@@ -15,14 +15,18 @@ Each endpoint is written once, in `api.ts`, and both paths call it.
 lib/api/
 ├── client.ts          ← createApiClient(): fetch wrapper, Bearer token, JSON, timeout, ApiError
 ├── config.ts          ← cookie names, tokenCookies(), clearTokenCookies(), apiUrl() (no server-only imports)
-├── server.ts          ← serverApi: token from the httpOnly cookie (server-only)
+├── server.ts          ← serverApi: token from the httpOnly cookie; 401 → /login, 403 → /forbidden (server-only)
 ├── browser.ts         ← browserApi: through /api/backend, or direct to the backend
 └── refresh.ts         ← refreshTokens(): POST /auth/refresh, deduped per process (imported by proxy.ts)
+lib/query.ts           ← prefetch(): queryClient.query + unstable_rethrow (server prefetch without swallowing redirects)
 
 proxy.ts                              ← refreshes expired tokens before the request reaches a page, action or route
 app/api/backend/[...path]/route.ts    ← forwards browser calls and attaches the token
-components/providers.tsx              ← QueryClientProvider, used by the root layout
-features/shared/action-runner.ts      ← runAction(): ApiError → { ok: false, error, fieldErrors }, 401 → /login
+components/providers.tsx              ← QueryClientProvider; 401 from the browser → /login
+features/shared/action-runner.ts      ← runAction(): ApiError 4xx → { ok: false, error, fieldErrors }, 401 → /login, unknown → generic message
+features/auth/domain.ts               ← PERMISSIONS + can()
+features/auth/session.ts              ← verifySession() (GET /auth/me, cached per request) + requirePermission(code)
+app/(app)/forbidden/page.tsx · app/(app)/not-found.tsx · app/(app)/error.tsx · app/not-found.tsx · app/error.tsx · app/global-error.tsx
 
 features/<feature>/
 ├── api.ts             ← endpoint functions; take an ApiClient, map the raw API shape → UI types
@@ -61,7 +65,8 @@ login action ── POST /auth/login ──▶ backend
 every request ── proxy.ts
    ├─ access_token present        → continue
    ├─ missing, refresh_token set  → POST /auth/refresh → new tokens on this request + Set-Cookie on the response
-   └─ neither / refresh fails     → /login (pages) or 401 (/api/backend)
+   ├─ refresh rejected (4xx) / no tokens → clear cookies, /login (pages) or 401 (/api/backend)
+   └─ backend down (5xx, network)  → let the request through, keep cookies (the page shows 500)
 
 Server Component / action ── serverApi ── Bearer from cookie ──▶ backend
 browser (hook)            ── /api/backend/* (route adds Bearer) ──▶ backend
@@ -70,6 +75,22 @@ browser (hook)            ── /api/backend/* (route adds Bearer) ──▶ ba
 - **Refresh in `proxy.ts`, not in the API client.** A Server Component cannot set cookies. It could use a refreshed token for one render, but it could not store a rotated refresh token, and the next request would log the user out.
 - **Dedupe concurrent refreshes.** Several parallel requests, such as link prefetches, share one refresh per process (`lib/api/refresh.ts`). With several instances, ask the backend to accept the previous refresh token for a few seconds after rotation.
 - **`refresh.ts` must not import `server-only`.** The proxy does not run in the react-server environment.
+- **A backend outage must not log users out.** `refreshTokens()` returns `null` only when the backend rejects the refresh token (4xx). On 5xx or a network error it throws, and the proxy lets the request through with the cookies intact.
+
+## Which check a page needs
+
+The backend checks the token and permission on every call, so a page that only reads backend data needs **nothing**. `serverApi` turns 401 into `/login` and 403 into `/forbidden`.
+
+| Page | Add |
+|---|---|
+| Only reads backend data | nothing |
+| Needs a specific permission | `const session = await requirePermission(PERMISSIONS.items.view)` |
+| Needs user data (name, rights passed to components) | `await verifySession()`, or use the session `requirePermission` returned |
+| Shows login-only content without calling the backend | `await verifySession()` (the proxy only saw a cookie) |
+
+- `verifySession()` asks `GET /auth/me`, which is always fresh, and React `cache` keeps it to one call per request. To skip that call, decode the access-token JWT inside `verifySession()` instead, but **verify its signature** with the backend's key, because users can edit their own cookies.
+- Hide buttons with `can(session.permissions, PERMISSIONS.items.edit)` passed down as props. This is UX only; the backend answers 403.
+- Do not `.catch(() => {})` around `serverApi`: the catch swallows the redirect. Use `prefetch()`, or catch only the `ApiError` you expect.
 - **Browser modes:**
   - **`NEXT_PUBLIC_API_MODE=proxy` (default):** the browser never holds a token, and no CORS setup is needed.
   - **`NEXT_PUBLIC_API_MODE=direct`:** the browser calls the backend with `credentials: "include"`. This needs three things:
@@ -180,15 +201,27 @@ export function apiUrl() {
 ```ts
 // server.ts
 import "server-only";
-import { cookies } from "next/headers";
-import { createApiClient } from "./client";
+import { cookies, headers } from "next/headers";
+import { redirect } from "next/navigation";
+import { ApiError, createApiClient, type ApiClient } from "./client";
 import { ACCESS_COOKIE, apiUrl } from "./config";
 
 // baseUrl is the function, not apiUrl(): `next build` (for example in Docker) has no API_URL.
-export const serverApi = createApiClient({
+const client = createApiClient({
   baseUrl: apiUrl,
   getToken: async () => (await cookies()).get(ACCESS_COOKIE)?.value,
 });
+
+/** 401 → /login · 403 while rendering → /forbidden · 403 in a server action → thrown, runAction shows a message */
+export const serverApi: ApiClient = async (path, init) => {
+  try {
+    return await client(path, init);
+  } catch (err) {
+    if (err instanceof ApiError && err.status === 401) redirect("/login");
+    if (err instanceof ApiError && err.status === 403 && !(await headers()).has("next-action")) redirect("/forbidden");
+    throw err;
+  }
+};
 ```
 
 ```ts
@@ -205,13 +238,16 @@ export const browserApi = createApiClient(
 ### lib/api/refresh.ts
 
 ```ts
-import { createApiClient } from "./client";
+import { ApiError, createApiClient } from "./client";
 import { apiUrl, type TokenSet } from "./config";
 
 /** In-flight refresh per refresh token: parallel requests share one result instead of rotating twice. */
 const inflight = new Map<string, Promise<TokenSet | null>>();
 
-/** New tokens, or null when the refresh token is no longer valid. No "server-only": proxy.ts imports it. */
+/**
+ * New tokens · null = the backend rejected the refresh token (4xx) → sign in again
+ * · throws = backend down (5xx, network) → keep the session. No "server-only": proxy.ts imports it.
+ */
 export function refreshTokens(refreshToken: string): Promise<TokenSet | null> {
   let pending = inflight.get(refreshToken);
   if (!pending) {
@@ -219,7 +255,10 @@ export function refreshTokens(refreshToken: string): Promise<TokenSet | null> {
       method: "POST",
       json: { refreshToken },
     })
-      .catch(() => null)
+      .catch((err) => {
+        if (err instanceof ApiError && err.status < 500) return null;
+        throw err;
+      })
       .finally(() => setTimeout(() => inflight.delete(refreshToken), 5_000));
     inflight.set(refreshToken, pending);
   }
@@ -240,7 +279,12 @@ export default async function proxy(req: NextRequest) {
   if (req.cookies.has(ACCESS_COOKIE)) return NextResponse.next();
 
   const refresh = req.cookies.get(REFRESH_COOKIE)?.value;
-  const tokens = refresh ? await refreshTokens(refresh) : null;
+  let tokens = null;
+  try {
+    tokens = refresh ? await refreshTokens(refresh) : null;
+  } catch {
+    return NextResponse.next(); // backend down: keep the cookies, the page shows an error
+  }
   if (!tokens) {
     const res = pathname.startsWith("/api/")
       ? NextResponse.json({ code: "unauthorized", message: "Please sign in again" }, { status: 401 })
@@ -337,16 +381,27 @@ export async function logout() {
 ```
 
 ```ts
-// features/auth/session.ts: the real check asks the backend; 401 → /login
+// features/auth/domain.ts: one source for permission codes (must match the backend)
+export const PERMISSIONS = {
+  items: { view: "items.view", edit: "items.edit", delete: "items.delete" },
+} as const;
+type ValueOf<T> = T[keyof T];
+export type Permission = ValueOf<{ [K in keyof typeof PERMISSIONS]: ValueOf<(typeof PERMISSIONS)[K]> }>;
+export const can = (permissions: readonly string[], code: Permission) => permissions.includes(code);
+```
+
+```ts
+// features/auth/session.ts: serverApi already redirects on 401
 export const verifySession = cache(async (): Promise<Session> => {
-  try {
-    const me = await serverApi<{ id: number; username: string; name: string }>("/auth/me");
-    return { userId: me.id, username: me.username, name: me.name };
-  } catch (err) {
-    if (err instanceof ApiError && err.status === 401) redirect("/login");
-    throw err;
-  }
+  const me = await serverApi<{ id: number; username: string; name: string; permissions: string[] }>("/auth/me");
+  return { userId: me.id, username: me.username, name: me.name, permissions: me.permissions };
 });
+
+export async function requirePermission(code: Permission): Promise<Session> {
+  const session = await verifySession();
+  if (!can(session.permissions, code)) redirect("/forbidden");
+  return session;
+}
 ```
 
 ### features/shared/action-runner.ts
@@ -362,7 +417,9 @@ export async function runAction<T extends object = object>(fn: () => Promise<T |
     if (err instanceof ActionError) return { ok: false, error: err.message };
     if (err instanceof ApiError && err.status === 401) redirect("/login");
     if (err instanceof ApiError && err.status < 500) return { ok: false, error: err.message, fieldErrors: err.fields };
-    throw err; // 5xx, network: the error page
+    unstable_rethrow(err); // redirect / notFound must pass
+    console.error("[action]", err); // 5xx, network, bug: log, and do not replace the page
+    return { ok: false, error: "Something went wrong, please try again" };
   }
 }
 ```
@@ -459,24 +516,48 @@ A client component uses the hook, never `browserApi` directly. It may also call 
 "use client";
 
 export function Providers({ children }: { children: ReactNode }) {
-  const [client] = useState(() => new QueryClient({ defaultOptions: { queries: { staleTime: 30_000 } } }));
+  const router = useRouter();
+  const [client] = useState(() => {
+    // 401 from /api/backend (session over, refresh failed) → /login, for every hook at once
+    const onError = (err: unknown) => {
+      if (err instanceof ApiError && err.status === 401) router.replace("/login");
+    };
+    return new QueryClient({
+      queryCache: new QueryCache({ onError }),
+      mutationCache: new MutationCache({ onError }),
+      defaultOptions: {
+        queries: { staleTime: 30_000, retry: (count, err) => !(err instanceof ApiError && err.status < 500) && count < 2 },
+      },
+    });
+  });
   return <QueryClientProvider client={client}>{children}</QueryClientProvider>;
+}
+```
+
+```ts
+// lib/query.ts: server prefetch (prefetchQuery is deprecated since TanStack 5.108)
+export function prefetch<T, K extends QueryKey>(queryClient: QueryClient, options: { queryKey: K; queryFn: QueryFunction<T, K> }) {
+  return queryClient.query(options).then(
+    () => undefined,
+    (err: unknown) => unstable_rethrow(err), // redirect/notFound pass; other errors: the client retries
+  );
 }
 ```
 
 ```tsx
 // app/(app)/items/page.tsx: the async part sits inside <Suspense> (cacheComponents)
 async function Items({ searchParams }: Pick<PageProps<"/items">, "searchParams">) {
-  await verifySession();
+  const session = await requirePermission(PERMISSIONS.items.view);
   const filter = itemFilterSchema.parse(await searchParams);
   const queryClient = new QueryClient();
-  // query() replaces prefetchQuery (deprecated since TanStack 5.108). .catch keeps prefetch semantics:
-  // the query stays in the error state and the client retries.
-  await queryClient.query({ queryKey: itemKeys.list(filter), queryFn: () => listItems(serverApi, filter) }).catch(() => {});
+  await prefetch(queryClient, { queryKey: itemKeys.list(filter), queryFn: () => listItems(serverApi, filter) });
   return (
-    <HydrationBoundary state={dehydrate(queryClient)}>
-      <ItemSearch initialFilter={filter} /> {/* useItems(filter) with the same key: no refetch on load */}
-    </HydrationBoundary>
+    <>
+      {can(session.permissions, PERMISSIONS.items.edit) && <ItemForm />}
+      <HydrationBoundary state={dehydrate(queryClient)}>
+        <ItemSearch initialFilter={filter} /> {/* useItems(filter) with the same key: no refetch on load */}
+      </HydrationBoundary>
+    </>
   );
 }
 ```
@@ -484,3 +565,25 @@ async function Items({ searchParams }: Pick<PageProps<"/items">, "searchParams">
 A filter that the client drives can be written to the URL with `window.history.replaceState`. The link stays shareable, and the server does not re-render on every keystroke.
 
 These examples target Next.js 16 (`proxy.ts`, `refresh()`, `RouteContext`), TanStack Query v5.108+ and zod 4.
+
+### Status pages
+
+```tsx
+// app/(app)/error.tsx: render errors inside the app shell (backend 5xx, network, bugs)
+"use client";
+
+export default function AppError({ error, retry }: { error: unknown; retry: () => void }) {
+  // production hides the message; digest matches the server log
+  const digest = error instanceof Error && "digest" in error ? String(error.digest) : undefined;
+  return (
+    <StatusPage code="500" title="Something went wrong" description={digest && `Reference: ${digest}`}>
+      <Button onClick={() => retry()}>Try again</Button>
+    </StatusPage>
+  );
+}
+```
+
+- Add `app/(app)/forbidden/page.tsx`, `app/(app)/not-found.tsx` (for `notFound()` inside the shell), `app/not-found.tsx` (unknown URLs), `app/error.tsx` (errors from the `(app)` layout) and `app/global-error.tsx` (root layout; it needs its own `<html>`/`<body>` and CSS import).
+- `error.tsx` does not wrap the layout of its own segment. A layout component that calls the backend, such as the user menu, catches its own errors: `verifySession().catch((err) => { unstable_rethrow(err); return null; })`.
+
+The mock backend in the starter issues HS256 JWT access tokens with a `perms` claim and two roles (`admin`, `viewer`), and answers 403 on missing permissions. That is enough to test every path above.

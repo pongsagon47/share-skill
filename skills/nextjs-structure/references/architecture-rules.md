@@ -189,7 +189,29 @@ Modules such as `excel/`, QR or PDF need not use layer file names. Each of their
 - `utils`, `helpers` and `common` are allowed only with a clear scope. Use the single word `shared` for "shared".
 - No empty folders, no pass-through wrappers, and no refactors for symmetry alone.
 
-## 13. Enforcement
+## 13. Authentication, authorization and errors
+
+- **Checks sit close to the data.** `proxy.ts` makes only optimistic checks: it reads the session cookie and refreshes tokens. It does no permission checks and no database or API lookups. Layouts are not guards, because they do not re-render on navigation.
+- **Who guards:**
+  - **DB app:** every page and action that reads or writes data verifies the session (`verifySession`, `requirePermission`, an action wrapper). Repositories trust their caller.
+  - **Backend-API app:** the backend checks the token and permission on every call. Pages add `requirePermission` only for page-level rights, and `verifySession` only when they need user data or show login-only content without a data call.
+- **Permissions:**
+  - Codes are constants in the auth `domain.ts` (`PERMISSIONS`, `can`).
+  - Gating with `can()` in the UI is UX only.
+  - Rights reach client components as props.
+- **Central failure handling:**
+  - 401 and 403 are handled in the API client, the action wrapper, the prefetch helper and the client query cache, not in each page.
+  - Never swallow Next.js control-flow errors (`redirect`, `notFound`): catch the specific error, or call `unstable_rethrow` first.
+- **Status pages:**
+  - `forbidden` for 403.
+  - `not-found` for `notFound()` and unknown URLs.
+  - `error.tsx` per app group for render errors (show `digest`; production hides messages).
+  - Root `error.tsx` and `global-error.tsx` as the last nets.
+  - Layout components that fetch handle their own errors.
+  - Actions return a generic message for unknown errors and log them.
+- **Token refresh** (backend-API apps): a rejected refresh token (4xx) ends the session. A backend outage (5xx, network) must not log the user out.
+
+## 14. Enforcement
 
 - ESLint enforces part of the rules:
   - no imports from `@/app/*`;

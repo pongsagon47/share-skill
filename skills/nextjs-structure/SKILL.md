@@ -1,6 +1,6 @@
 ---
 name: nextjs-structure
-description: How to lay out and split code in a Next.js App Router app (Feature-first Layered Architecture). app/ holds routes only and page.tsx composes; every feature has the same shape (action.ts, repository.ts, domain.ts, schema.ts, components/); shared code sits at the side level or in components/ui and lib/. Covers what belongs in an action versus the repository, read-only actions, auth/session placement, when to split or merge files, naming (utils/helpers/common with a clear scope), server-action export rules, zod validation, and backend-API apps (server calls plus TanStack Query, tokens in httpOnly cookies refreshed in proxy.ts, no pass-through repository). Use when starting a Next.js project, adding a page, feature, component, server action, DB query, API call or form validation, deciding whether to split or merge files, or reviewing where code belongs.
+description: How to lay out and split code in a Next.js App Router app (Feature-first Layered Architecture). app/ holds routes only and page.tsx composes; every feature has the same shape (action.ts, repository.ts, domain.ts, schema.ts, components/); shared code sits at the side level or in components/ui and lib/. Covers what belongs in an action versus the repository, read-only actions, auth/session placement, which session or permission check each page needs (proxy is optimistic only, requirePermission, central 401/403 handling), status pages (403/404/500 and error boundaries), when to split or merge files, naming (utils/helpers/common with a clear scope), server-action export rules, zod validation, and backend-API apps (server calls plus TanStack Query, tokens in httpOnly cookies refreshed in proxy.ts, no pass-through repository). Use when starting a Next.js project, adding a page, feature, component, server action, DB query, API call or form validation, deciding whether to split or merge files, or reviewing where code belongs.
 ---
 
 # Writing Next.js App Router code: structure and file splitting
@@ -180,6 +180,42 @@ Follow the project's Next.js version for params, caching and Suspense requiremen
    - Return `{ ok: true } | { ok: false; error: string }`, with the result type kept in `domain.ts`.
 3. **Rules:** decisions such as "can this status change to that one" go in `domain.ts` as pure functions. The action calls them, and the UI calls them too, to disable buttons early.
 4. **UI:** the client component that triggers it lives in the feature's `components/` and imports the action.
+
+## Auth, permissions and status pages
+
+Checks belong close to the data. `proxy.ts` only does an optimistic check: is there a session cookie? It refreshes tokens in backend-API apps, and it never does permission checks or the real session check. The proxy runs on every request, including prefetches, and it has been bypassed before (CVE-2025-29927). Layouts are not a guard either, because they do not re-render on navigation.
+
+**Which check a page needs:**
+
+| Page | DB app (Next reads the DB) | Backend-API app (the backend checks every call) |
+|---|---|---|
+| Reads data | `await verifySession()` (required: repositories trust their caller) | nothing; `serverApi` handles 401 → `/login`, 403 → `/forbidden` |
+| Needs a specific permission | `await requirePermission(PERMISSIONS.x.view)` | `await requirePermission(PERMISSIONS.x.view)` |
+| Needs user data (name, rights for `can()`) | `verifySession()` or the session `requirePermission` returns | the same |
+| Login-only content with no data call | `verifySession()` | `verifySession()` (the proxy only saw a cookie) |
+
+- **Session helpers** live in `features/<side>/auth/session.ts`:
+  - `verifySession()` is wrapped in React `cache`, so it runs once per request.
+  - `requirePermission(code)` calls it and redirects to `/forbidden` when the code is missing, then returns the session.
+- **Permission codes** live in one constant (`PERMISSIONS` in `auth/domain.ts`), checked with `can(perms, code)`. TypeScript catches typos.
+  - Hiding buttons and menu items with `can()` is UX only; the action or the backend makes the real decision.
+  - Pass rights to client components as props (`canEdit`).
+- **Actions** check the session themselves; a wrapper such as `runAction` does it for every action. In a backend-API app, the backend checks.
+- **Handle 401/403 centrally**, never page by page:
+  - the server API client (render: redirect; inside a server action: return a message);
+  - `runAction`;
+  - a server-prefetch helper;
+  - TanStack `QueryCache`/`MutationCache` `onError`.
+- **Never `.catch(() => {})` around calls that may `redirect()` or `notFound()`.** It swallows them. Catch only the error you expect, or call `unstable_rethrow(err)` first.
+- **Status pages** share one `StatusPage` component:
+  - `forbidden/page.tsx`;
+  - `not-found.tsx` (the app group for `notFound()`, the root for unknown URLs);
+  - `error.tsx` inside the app group (backend 5xx or a bug during render; Next 16 props `{ error, retry }`; show `error.digest`, because production hides the message);
+  - root `error.tsx` and `global-error.tsx`.
+- **`error.tsx` does not wrap the layout of its own segment.** A layout component that fetches, such as a user menu, catches its own errors (with `unstable_rethrow`) so that a backend outage does not take down the whole app.
+- **`runAction` turns unknown errors into a generic message** and logs them on the server. A failing button should not replace the page.
+
+Full code for the backend-API version is in [references/api.md](references/api.md).
 
 ## Data from a backend API
 
