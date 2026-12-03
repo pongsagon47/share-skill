@@ -1,11 +1,14 @@
 # Data from a backend API
 
-Use this when Next.js is the frontend and the data comes from a separate backend API. A runnable version of everything below, with a mock backend, is the `api` branch of [nextjs-starter](https://github.com/pongsagon47/nextjs-starter/tree/api) (`npx degit pongsagon47/nextjs-starter#api my-app`).
+Use this when Next.js is the frontend and the data comes from a separate backend API. Runnable versions with a mock backend are in [nextjs-starter](https://github.com/pongsagon47/nextjs-starter):
 
-Two paths exist in the same project, often on the same page:
+- branch `api`: server path only (`npx degit pongsagon47/nextjs-starter#api my-app`), the default;
+- branch `api-tanstack`: plus the optional browser path.
 
-- **Server path:** Server Components and server actions call the backend with `serverApi`.
-- **Client path:** TanStack Query hooks call it from the browser with `browserApi`, through a Next route that attaches the token.
+Two paths can exist in the same project:
+
+- **Server path (default, always):** Server Components read and server actions write, calling the backend with `serverApi`.
+- **Browser path (optional):** TanStack Query hooks call it from the browser with `browserApi`, through a Next route that attaches the token. Add it only for screens that need it (search-as-you-type, polling, infinite scroll, optimistic updates).
 
 Each endpoint is written once, in `api.ts`, and both paths call it.
 
@@ -16,24 +19,25 @@ lib/api/
 ├── client.ts          ← createApiClient(): fetch wrapper, Bearer token, JSON, timeout, ApiError
 ├── config.ts          ← cookie names, tokenCookies(), clearTokenCookies(), apiUrl() (no server-only imports)
 ├── server.ts          ← serverApi: token from the httpOnly cookie; 401 → /login, 403 → /forbidden (server-only)
-├── browser.ts         ← browserApi: through /api/backend, or direct to the backend
+├── action-scope.ts    ← AsyncLocalStorage: runAction marks its scope so serverApi knows render vs action
+├── browser.ts         ← (browser path) browserApi: through /api/backend, or direct to the backend
 └── refresh.ts         ← refreshTokens(): POST /auth/refresh, deduped per process (imported by proxy.ts)
-lib/query.ts           ← prefetch(): queryClient.query + unstable_rethrow (server prefetch without swallowing redirects)
+lib/query.ts           ← (browser path) prefetch(): queryClient.query + unstable_rethrow
+lib/action-runner.ts   ← runAction / ActionResult / ActionError: ApiError 4xx → { ok: false, error, fieldErrors }, 401 → /login, unknown → generic message
 
 proxy.ts                              ← refreshes expired tokens before the request reaches a page, action or route
-app/api/backend/[...path]/route.ts    ← forwards browser calls and attaches the token
-components/providers.tsx              ← QueryClientProvider; 401 from the browser → /login
-features/shared/action-runner.ts      ← runAction(): ApiError 4xx → { ok: false, error, fieldErrors }, 401 → /login, unknown → generic message
+app/api/backend/[...path]/route.ts    ← (browser path) forwards browser calls and attaches the token
+components/providers.tsx              ← (browser path) QueryClientProvider; 401 from the browser → /login
 features/auth/domain.ts               ← PERMISSIONS + can()
 features/auth/session.ts              ← verifySession() (GET /auth/me, cached per request) + requirePermission(code)
 app/(app)/forbidden/page.tsx · app/(app)/not-found.tsx · app/(app)/error.tsx · app/not-found.tsx · app/error.tsx · app/global-error.tsx
 
 features/<feature>/
-├── api.ts             ← endpoint functions; take an ApiClient, map the raw API shape → UI types
+├── api.ts             ← endpoint functions (reads + writes); take an ApiClient, map the raw API shape → UI types
 ├── domain.ts          ← hand-written UI types + TanStack query keys + labels and UI rules
 ├── schema.ts          ← zod: form and action input
-├── action.ts          ← "use server": zod → api.ts with serverApi → refresh()
-├── hook.ts            ← "use client": useQuery / useMutation with browserApi
+├── action.ts          ← "use server", writes only: zod → api.ts with serverApi through runAction → refresh()
+├── hook.ts            ← (browser path) "use client": useQuery / useMutation with browserApi
 └── components/
 ```
 
@@ -69,7 +73,7 @@ every request ── proxy.ts
    └─ backend down (5xx, network)  → let the request through, keep cookies (the page shows 500)
 
 Server Component / action ── serverApi ── Bearer from cookie ──▶ backend
-browser (hook)            ── /api/backend/* (route adds Bearer) ──▶ backend
+browser (hook, optional)  ── /api/backend/* (route adds Bearer) ──▶ backend
 ```
 
 - **Refresh in `proxy.ts`, not in the API client.** A Server Component cannot set cookies. It could use a refreshed token for one render, but it could not store a rotated refresh token, and the next request would log the user out.
@@ -201,8 +205,9 @@ export function apiUrl() {
 ```ts
 // server.ts
 import "server-only";
-import { cookies, headers } from "next/headers";
+import { cookies } from "next/headers";
 import { redirect } from "next/navigation";
+import { inActionScope } from "./action-scope";
 import { ApiError, createApiClient, type ApiClient } from "./client";
 import { ACCESS_COOKIE, apiUrl } from "./config";
 
@@ -218,7 +223,7 @@ export const serverApi: ApiClient = async (path, init) => {
     return await client(path, init);
   } catch (err) {
     if (err instanceof ApiError && err.status === 401) redirect("/login");
-    if (err instanceof ApiError && err.status === 403 && !(await headers()).has("next-action")) redirect("/forbidden");
+    if (err instanceof ApiError && err.status === 403 && !inActionScope()) redirect("/forbidden");
     throw err;
   }
 };
@@ -404,14 +409,31 @@ export async function requirePermission(code: Permission): Promise<Session> {
 }
 ```
 
-### features/shared/action-runner.ts
+### lib/api/action-scope.ts and lib/action-runner.ts
 
 ```ts
+// lib/api/action-scope.ts: tells serverApi whether it runs inside runAction
+// (403 → message) or during render (403 → /forbidden), without guessing from Next's internal headers
 import "server-only";
+import { AsyncLocalStorage } from "node:async_hooks";
+
+const scope = new AsyncLocalStorage<true>();
+export const runInActionScope = <T>(fn: () => Promise<T>) => scope.run(true, fn);
+export const inActionScope = () => scope.getStore() === true;
+```
+
+```ts
+// lib/action-runner.ts: runAction + ActionResult + ActionError in one file (they are always used together)
+import "server-only";
+
+export class ActionError extends Error {}
+export type ActionResult<T extends object = object> =
+  | ({ ok: true } & T)
+  | { ok: false; error: string; fieldErrors?: Record<string, string[] | undefined> };
 
 export async function runAction<T extends object = object>(fn: () => Promise<T | void>): Promise<ActionResult<T>> {
   try {
-    const value = await fn();
+    const value = await runInActionScope(fn);
     return { ok: true, ...(value as T) };
   } catch (err) {
     if (err instanceof ActionError) return { ok: false, error: err.message };
@@ -442,7 +464,7 @@ export const itemKeys = {
 ```
 
 ```ts
-// api.ts: written once, called with serverApi (pages, actions) or browserApi (hooks)
+// api.ts: reads and writes, called with serverApi (pages, actions) or browserApi (hooks, browser path)
 import { ApiError, type ApiClient } from "@/lib/api/client";
 
 type ItemDto = { id: number; name: string; status: ItemStatus; updated_at: string };
@@ -468,7 +490,7 @@ export async function findItem(api: ApiClient, id: number) {
 - **Responses:** type them by hand. Parse with zod only where a wrong shape would be costly, such as money or permissions.
 - **`domain.ts` rules** (which buttons to show) must mirror the backend, which makes the real decision and answers 409 or 422.
 
-### action.ts and hook.ts
+### action.ts and (browser path) hook.ts
 
 ```ts
 // action.ts
@@ -509,7 +531,25 @@ export function useChangeItemStatus() {
 
 A client component uses the hook, never `browserApi` directly. It may also call server actions, which run on the server with `serverApi`. If server-rendered parts of the page show the same data, call `router.refresh()` after a client mutation too.
 
-### Providers and server first → client hydration
+### A page on the server path (default)
+
+```tsx
+// app/(app)/items/page.tsx: the async part sits inside <Suspense> (cacheComponents); filters live in the URL (GET form)
+async function Items({ searchParams }: Pick<PageProps<"/items">, "searchParams">) {
+  const session = await requirePermission(PERMISSIONS.items.view);
+  const filter = itemFilterSchema.parse(await searchParams);
+  const items = await listItems(serverApi, filter); // 401/403 handled inside serverApi
+  return (
+    <>
+      {can(session.permissions, PERMISSIONS.items.edit) && <ItemForm />}
+      <ItemFilters filter={filter} />
+      <ItemList items={items} />
+    </>
+  );
+}
+```
+
+### (Browser path) Providers and server first → client hydration
 
 ```tsx
 // components/providers.tsx
